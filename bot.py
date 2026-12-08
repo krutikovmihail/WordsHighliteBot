@@ -7,7 +7,7 @@ import asyncio
 import sys
 import pytz
 from datetime import time
-from telegram import Update
+from telegram import Update, Poll
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -16,6 +16,19 @@ from telegram.ext import (
     MessageHandler,
     filters
 )
+
+import socket
+
+# Принудительно отключаем IPv6 для Telegram
+original_getaddrinfo = socket.getaddrinfo
+
+def ipv4_only_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+    responses = original_getaddrinfo(host, port, family, type, proto, flags)
+    # Фильтруем только IPv4 (AF_INET)
+    ipv4_responses = [r for r in responses if r[0] == socket.AF_INET]
+    return ipv4_responses if ipv4_responses else responses
+
+socket.getaddrinfo = ipv4_only_getaddrinfo
 
 # Configure logging to file
 logging.basicConfig(
@@ -59,14 +72,14 @@ def init_database():
         with sqlite3.connect(DB_NAME) as conn:
             logger.info(f"Created new database: {DB_NAME}")
 
-def safe_table_name(chat_id: int) -> str:
+def safe_table_name(chat_id: int, suffix: str = "words") -> str:
     """Generate safe SQL table name from chat ID"""
     # Remove sign and keep only digits
-    return f"chat_{re.sub(r'[^0-9]', '', str(chat_id))}_words"
+    return f"chat_{re.sub(r'[^0-9]', '', str(chat_id))}_{suffix}"
 
 def create_chat_table(chat_id: int):
     """Create word table for chat if not exists"""
-    table_name = safe_table_name(chat_id)
+    table_name = safe_table_name(chat_id, "words")
     
     try:
         with sqlite3.connect(DB_NAME) as conn:
@@ -80,8 +93,27 @@ def create_chat_table(chat_id: int):
     except Exception as e:
         logger.error(f"Table creation error: {e}", exc_info=True)
 
+def create_phrases_table(chat_id: int):
+    """Create phrases table for chat if not exists"""
+    table_name = safe_table_name(chat_id, "phrases")
+    
+    try:
+        with sqlite3.connect(DB_NAME) as conn:
+            conn.execute(f"""
+                CREATE TABLE IF NOT EXISTS "{table_name}" (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    phrase TEXT NOT NULL,
+                    meaning_en TEXT NOT NULL,
+                    meaning_ru TEXT NOT NULL,
+                    UNIQUE(phrase, meaning_en, meaning_ru)
+                )
+            """)
+        logger.info(f"Created phrases table for chat {chat_id}: {table_name}")
+    except Exception as e:
+        logger.error(f"Phrases table creation error: {e}", exc_info=True)
+
 def get_active_chats():
-    """Retrieve all group chats with non-empty word tables"""
+    """Retrieve all group chats with non-empty word or phrase tables"""
     active_chats = []
     try:
         with sqlite3.connect(DB_NAME) as conn:
@@ -89,23 +121,38 @@ def get_active_chats():
             cursor.execute("SELECT name FROM sqlite_master WHERE type='table'")
             tables = cursor.fetchall()
             
+            chat_ids = set()
+            
             for table in tables:
                 table_name = table[0]
+
                 if table_name.startswith("chat_") and table_name.endswith("_words"):
                     chat_id_str = table_name.replace("chat_", "").replace("_words", "")
-                    
-                    # Only process group chats (negative IDs)
                     try:
                         chat_id = int(chat_id_str)
-                        # Convert to negative ID for groups
                         if chat_id > 0:
-                            chat_id = -chat_id
+                            chat_id = -chat_id  # Convert to negative ID for groups
+
+                        cursor.execute(f'SELECT COUNT(*) FROM "{table_name}"')
+                        if cursor.fetchone()[0] > 0:
+                            chat_ids.add(chat_id)
                     except ValueError:
                         continue
-                    
-                    cursor.execute(f'SELECT COUNT(*) FROM "{table_name}"')
-                    if cursor.fetchone()[0] > 0:
-                        active_chats.append(chat_id)
+
+                elif table_name.startswith("chat_") and table_name.endswith("_phrases"):
+                    chat_id_str = table_name.replace("chat_", "").replace("_phrases", "")
+                    try:
+                        chat_id = int(chat_id_str)
+                        if chat_id > 0:
+                            chat_id = -chat_id  # Convert to negative ID for groups
+
+                        cursor.execute(f'SELECT COUNT(*) FROM "{table_name}"')
+                        if cursor.fetchone()[0] > 0:
+                            chat_ids.add(chat_id)
+                    except ValueError:
+                        continue
+            
+            active_chats = list(chat_ids)
     
     except Exception as e:
         logger.error(f"Active chats error: {e}")
@@ -114,7 +161,7 @@ def get_active_chats():
 
 def get_random_words(chat_id: int, count=5):
     """Retrieve random words from chat's table"""
-    table_name = safe_table_name(chat_id)
+    table_name = safe_table_name(chat_id, "words")
     words = []
     
     try:
@@ -140,7 +187,7 @@ def get_random_words(chat_id: int, count=5):
 
 def add_words_to_table(chat_id: int, words: list) -> int:
     """Add words to chat table, ignore duplicates"""
-    table_name = safe_table_name(chat_id)
+    table_name = safe_table_name(chat_id, "words")
     added_count = 0
     
     try:
@@ -176,6 +223,112 @@ def add_words_to_table(chat_id: int, words: list) -> int:
         logger.error(f"Critical word addition error: {e}", exc_info=True)
         return 0
 
+def add_phrases_to_table(chat_id: int, phrases: list) -> int:
+    """Add phrases to chat table, ignore duplicates"""
+    table_name = safe_table_name(chat_id, "phrases")
+    added_count = 0
+    
+    try:
+        with sqlite3.connect(DB_NAME) as conn:
+            cursor = conn.cursor()
+            
+            # Verify table exists
+            cursor.execute(f"SELECT name FROM sqlite_master WHERE type='table' AND name='{table_name}'")
+            if not cursor.fetchone():
+                logger.warning(f"Table {table_name} missing! Creating...")
+                create_phrases_table(chat_id)
+            
+            # Insert phrases
+            for phrase, meaning_en, meaning_ru in phrases:
+                try:
+                    cursor.execute(
+                        f'INSERT INTO "{table_name}" (phrase, meaning_en, meaning_ru) VALUES (?, ?, ?)',
+                        (phrase, meaning_en, meaning_ru)
+                    )
+                    added_count += 1
+                except sqlite3.IntegrityError:
+                    pass  # Duplicate handling
+                except Exception as e:
+                    logger.error(f"Phrase insertion error '{phrase}': {e}")
+            
+            conn.commit()
+        
+        logger.info(f"Added {added_count}/{len(phrases)} phrases to chat {chat_id}")
+        return added_count
+        
+    except Exception as e:
+        logger.error(f"Critical phrase addition error: {e}", exc_info=True)
+        return 0
+
+def get_two_random_phrases_with_options(chat_id: int):
+    """Get two different random phrases with answer options (EN and RU)"""
+    table_name = safe_table_name(chat_id, "phrases")
+    
+    try:
+        with sqlite3.connect(DB_NAME) as conn:
+            cursor = conn.cursor()
+            
+            # Check total phrases
+            cursor.execute(f'SELECT COUNT(*) FROM "{table_name}"')
+            total = cursor.fetchone()[0]
+            
+            # Need at least 2 phrases for different questions
+            if total < 2:
+                return None, None
+            
+            # Get two different random phrases
+            cursor.execute(
+                f'SELECT id, phrase, meaning_en, meaning_ru FROM "{table_name}" ORDER BY RANDOM() LIMIT 2'
+            )
+            rows = cursor.fetchall()
+            
+            if len(rows) < 2:
+                return None, None
+            
+            results = []
+            
+            for row in rows:
+                phrase_id, phrase, meaning_en, meaning_ru = row
+                
+                # For EN quiz: correct is meaning_en, wrongs are other EN meanings
+                cursor.execute(
+                    f'SELECT meaning_en FROM "{table_name}" WHERE id != ? ORDER BY RANDOM() LIMIT 3',
+                    (phrase_id,)
+                )
+                wrong_en = [r[0] for r in cursor.fetchall()]
+                options_en = wrong_en + [meaning_en]
+                random.shuffle(options_en)
+                correct_en_id = options_en.index(meaning_en)
+                
+                # For RU quiz: correct is meaning_ru, wrongs are other RU meanings
+                cursor.execute(
+                    f'SELECT meaning_ru FROM "{table_name}" WHERE id != ? ORDER BY RANDOM() LIMIT 3',
+                    (phrase_id,)
+                )
+                wrong_ru = [r[0] for r in cursor.fetchall()]
+                options_ru = wrong_ru + [meaning_ru]
+                random.shuffle(options_ru)
+                correct_ru_id = options_ru.index(meaning_ru)
+                
+                results.append({
+                    'phrase': phrase,
+                    'en': {
+                        'options': options_en,
+                        'correct_id': correct_en_id
+                    },
+                    'ru': {
+                        'options': options_ru,
+                        'correct_id': correct_ru_id
+                    }
+                })
+            
+            # Return two different phrases
+            return results[0], results[1]
+            
+    except Exception as e:
+        logger.error(f"Two phrases retrieval error for chat {chat_id}: {e}")
+        return None, None
+
 async def send_random_words(context: ContextTypes.DEFAULT_TYPE):
     """Send random words to all active group chats"""
     logger.info("Starting daily word distribution")
@@ -193,25 +346,52 @@ async def send_random_words(context: ContextTypes.DEFAULT_TYPE):
             if chat_id > 0:
                 logger.info(f"Skipping personal chat {chat_id}")
                 continue
-                
+            
+            # Send words if available
             words = get_random_words(chat_id)
-            
-            if not words:
-                logger.info(f"No words for chat {chat_id}")
-                continue
+            if words:
+                message = "📚 Words to revise:\n\n"
+                for i, word in enumerate(words, 1):
+                    message += f"{i}. {word}\n"
                 
-            # Format message in Russian
-            message = "📚 Words to revise:\n\n"
-            for i, word in enumerate(words, 1):
-                message += f"{i}. {word}\n"
+                await context.bot.send_message(
+                    chat_id=chat_id,
+                    text=message
+                )
+                logger.info(f"Sent {len(words)} words to group chat {chat_id}")
+                await asyncio.sleep(0.5)
+            else:
+                logger.info(f"No words for chat {chat_id}, skipping word list")
             
-            await context.bot.send_message(
-                chat_id=chat_id,
-                text=message
-            )
-            logger.info(f"Sent {len(words)} words to group chat {chat_id}")
+            # Send phrase quizzes if available
+            phrase1, phrase2 = get_two_random_phrases_with_options(chat_id)
             
-            # Short delay between messages
+            if phrase1:
+                # English quiz for first phrase
+                await context.bot.send_poll(
+                    chat_id=chat_id,
+                    question=f"Pick the right option: {phrase1['phrase']} - ...",
+                    options=phrase1['en']['options'],
+                    type=Poll.QUIZ,
+                    correct_option_id=phrase1['en']['correct_id'],
+                    is_anonymous=True
+                )
+                logger.info(f"Sent EN quiz to chat {chat_id}")
+                await asyncio.sleep(0.5)
+            
+            if phrase2:
+                # Russian quiz for second phrase (different from first)
+                await context.bot.send_poll(
+                    chat_id=chat_id,
+                    question=f"Pick the right option: {phrase2['phrase']} - ...",
+                    options=phrase2['ru']['options'],
+                    type=Poll.QUIZ,
+                    correct_option_id=phrase2['ru']['correct_id'],
+                    is_anonymous=True
+                )
+                logger.info(f"Sent RU quiz to chat {chat_id}")
+            
+            # Short delay between chats
             await asyncio.sleep(0.5)
             
         except Exception as e:
@@ -224,9 +404,20 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     await update.message.reply_text(
         f"Привет {user.first_name}! Я бот для работы с группами.\n\n"
         "Добавь меня в группу, и я буду автоматически сохранять слова из сообщений "
-        "с пометкой #WordsToLearn.\n\n"
-        "Каждый день в 12:00 по МСК я буду отправлять 5 случайных слов для повторения!"
+        "с пометкой #WordsToLearn и фразы из сообщений с пометкой #WordsToPractice.\n\n"
+        "Каждый день в 12:00 по МСК я буду отправлять 5 случайных слов для повторения "
+        "и два опроса с фразами!"
     )
+
+async def test_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Test daily distribution immediately"""
+    # Проверяем, что команду вызвал админ/владелец в личке (опционально)
+    if update.effective_chat.type != "private":
+        return
+    
+    await update.message.reply_text("🔄 Запускаю тестовую рассылку...")
+    await send_random_words(context)
+    await update.message.reply_text("✅ Тестовая рассылка завершена!")
 
 async def handle_chat_addition(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Process bot being added to chats"""
@@ -244,11 +435,12 @@ async def handle_chat_addition(update: Update, context: ContextTypes.DEFAULT_TYP
             # Only create tables for group chats
             if chat_id < 0:
                 create_chat_table(chat_id)
+                create_phrases_table(chat_id)
             else:
                 logger.info(f"Skipping table creation for personal chat {chat_id}")
 
 async def handle_word_messages(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Process messages with #WordsToLearn tag"""
+    """Process messages with #WordsToLearn or #WordsToPractice tags"""
     message = update.message
     if not message or not message.text:
         return
@@ -265,35 +457,69 @@ async def handle_word_messages(update: Update, context: ContextTypes.DEFAULT_TYP
     # Log all messages for debugging
     logger.debug(f"Received message in group {chat_id}: {text[:50]}...")
     
-    # Check for tag
-    if not re.search(r'^\s*#WordsToLearn\b', text, re.IGNORECASE):
-        logger.debug(f"Message does not contain #WordsToLearn tag")
-        return
-    
-    # Extract words
-    lines = text.split('\n')
-    words = []
-    found_hashtag = False
-    
-    for line in lines:
-        clean_line = line.strip()
-        if not clean_line:
-            continue
-            
-        if "#WordsToLearn" in clean_line:
-            found_hashtag = True
-            continue
-            
-        if found_hashtag:
-            words.append(clean_line)
-    
-    if not words:
-        logger.info(f"Empty word message from {user_id} in {chat_id}")
-        return
+    # Check for #WordsToLearn tag
+    if re.search(r'^\s*#WordsToLearn\b', text, re.IGNORECASE):
+        # Extract words
+        lines = text.split('\n')
+        words = []
+        found_hashtag = False
         
-    # Add to database
-    added_count = add_words_to_table(chat_id, words)
-    logger.info(f"Processed message: added {added_count} words in group chat {chat_id}")
+        for line in lines:
+            clean_line = line.strip()
+            if not clean_line:
+                continue
+                
+            if "#WordsToLearn" in clean_line:
+                found_hashtag = True
+                continue
+                
+            if found_hashtag:
+                words.append(clean_line)
+        
+        if not words:
+            logger.info(f"Empty word message from {user_id} in {chat_id}")
+            return
+            
+        # Add to database
+        added_count = add_words_to_table(chat_id, words)
+        logger.info(f"Processed message: added {added_count} words in group chat {chat_id}")
+        return
+    
+    # Check for #WordsToPractice tag
+    if re.search(r'^\s*#WordsToPractice\b', text, re.IGNORECASE):
+        # Extract phrases
+        lines = text.split('\n')
+        phrases = []
+        found_hashtag = False
+        
+        for line in lines:
+            clean_line = line.strip()
+            if not clean_line:
+                continue
+                
+            if "#WordsToPractice" in clean_line:
+                found_hashtag = True
+                continue
+                
+            if found_hashtag:
+                # Parse format: <phrase> = <meaning_en> | <meaning_ru>
+                match = re.match(r'^(.+?)\s*=\s*(.+?)\s*\|\s*(.+?)$', clean_line)
+                if match:
+                    phrase = match.group(1).strip()
+                    meaning_en = match.group(2).strip()
+                    meaning_ru = match.group(3).strip()
+                    phrases.append((phrase, meaning_en, meaning_ru))
+                else:
+                    logger.warning(f"Invalid phrase format in line: {clean_line}")
+        
+        if not phrases:
+            logger.info(f"No valid phrases found in message from {user_id} in {chat_id}")
+            return
+            
+        # Add to database
+        added_count = add_phrases_to_table(chat_id, phrases)
+        logger.info(f"Processed message: added {added_count} phrases in group chat {chat_id}")
+        return
 
 def main() -> None:
     """Launch the bot"""
@@ -317,6 +543,7 @@ def main() -> None:
             
         # Register handlers
         application.add_handler(CommandHandler("start", start_command))
+        application.add_handler(CommandHandler("test", test_command))
         application.add_handler(ChatMemberHandler(handle_chat_addition))
         
         # Fixed message handler - removed ChatType filter
