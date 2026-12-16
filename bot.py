@@ -19,12 +19,11 @@ from telegram.ext import (
 
 import socket
 
-# Принудительно отключаем IPv6 для Telegram
 original_getaddrinfo = socket.getaddrinfo
 
 def ipv4_only_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
     responses = original_getaddrinfo(host, port, family, type, proto, flags)
-    # Фильтруем только IPv4 (AF_INET)
+
     ipv4_responses = [r for r in responses if r[0] == socket.AF_INET]
     return ipv4_responses if ipv4_responses else responses
 
@@ -39,6 +38,9 @@ logging.basicConfig(
         logging.StreamHandler()
     ]
 )
+
+logging.getLogger("httpx").setLevel(logging.WARNING)
+
 logger = logging.getLogger(__name__)
 
 # Configuration
@@ -260,8 +262,8 @@ def add_phrases_to_table(chat_id: int, phrases: list) -> int:
         logger.error(f"Critical phrase addition error: {e}", exc_info=True)
         return 0
 
-def get_two_random_phrases_with_options(chat_id: int):
-    """Get two different random phrases with answer options (EN and RU)"""
+def get_four_random_phrases_with_options(chat_id: int):
+    """Get four different random phrases with answer options (2 EN + 2 RU)"""
     table_name = safe_table_name(chat_id, "phrases")
     
     try:
@@ -272,18 +274,18 @@ def get_two_random_phrases_with_options(chat_id: int):
             cursor.execute(f'SELECT COUNT(*) FROM "{table_name}"')
             total = cursor.fetchone()[0]
             
-            # Need at least 2 phrases for different questions
-            if total < 2:
-                return None, None
+            # Need at least 4 phrases for unique questions
+            if total < 4:
+                return None, None, None, None
             
-            # Get two different random phrases
+            # Get four different random phrases
             cursor.execute(
-                f'SELECT id, phrase, meaning_en, meaning_ru FROM "{table_name}" ORDER BY RANDOM() LIMIT 2'
+                f'SELECT id, phrase, meaning_en, meaning_ru FROM "{table_name}" ORDER BY RANDOM() LIMIT 4'
             )
             rows = cursor.fetchall()
             
-            if len(rows) < 2:
-                return None, None
+            if len(rows) < 4:
+                return None, None, None, None
             
             results = []
             
@@ -322,15 +324,15 @@ def get_two_random_phrases_with_options(chat_id: int):
                     }
                 })
             
-            # Return two different phrases
-            return results[0], results[1]
+            # Return 4 different phrases: 2 for EN quizzes, 2 for RU quizzes
+            return results[0], results[1], results[2], results[3]
             
     except Exception as e:
-        logger.error(f"Two phrases retrieval error for chat {chat_id}: {e}")
-        return None, None
+        logger.error(f"Four phrases retrieval error for chat {chat_id}: {e}")
+        return None, None, None, None
 
 async def send_random_words(context: ContextTypes.DEFAULT_TYPE):
-    """Send random words to all active group chats"""
+    """Send random words and 4 quizzes (2 EN + 2 RU) to all active group chats"""
     logger.info("Starting daily word distribution")
     active_chats = get_active_chats()
     
@@ -347,7 +349,6 @@ async def send_random_words(context: ContextTypes.DEFAULT_TYPE):
                 logger.info(f"Skipping personal chat {chat_id}")
                 continue
             
-            # Send words if available
             words = get_random_words(chat_id)
             if words:
                 message = "📚 Words to revise:\n\n"
@@ -363,35 +364,55 @@ async def send_random_words(context: ContextTypes.DEFAULT_TYPE):
             else:
                 logger.info(f"No words for chat {chat_id}, skipping word list")
             
-            # Send phrase quizzes if available
-            phrase1, phrase2 = get_two_random_phrases_with_options(chat_id)
+            phrase1, phrase2, phrase3, phrase4 = get_four_random_phrases_with_options(chat_id)
             
             if phrase1:
-                # English quiz for first phrase
                 await context.bot.send_poll(
                     chat_id=chat_id,
-                    question=f"Pick the right option: {phrase1['phrase']} - ...",
+                    question=f"🇬🇧 What does this phrase mean: \"{phrase1['phrase']}\"?",
                     options=phrase1['en']['options'],
                     type=Poll.QUIZ,
                     correct_option_id=phrase1['en']['correct_id'],
                     is_anonymous=True
                 )
-                logger.info(f"Sent EN quiz to chat {chat_id}")
+                logger.info(f"Sent EN quiz 1 to chat {chat_id}")
                 await asyncio.sleep(0.5)
             
             if phrase2:
-                # Russian quiz for second phrase (different from first)
                 await context.bot.send_poll(
                     chat_id=chat_id,
-                    question=f"Pick the right option: {phrase2['phrase']} - ...",
-                    options=phrase2['ru']['options'],
+                    question=f"🇬🇧 What does this phrase mean: \"{phrase2['phrase']}\"?",
+                    options=phrase2['en']['options'],
                     type=Poll.QUIZ,
-                    correct_option_id=phrase2['ru']['correct_id'],
+                    correct_option_id=phrase2['en']['correct_id'],
                     is_anonymous=True
                 )
-                logger.info(f"Sent RU quiz to chat {chat_id}")
+                logger.info(f"Sent EN quiz 2 to chat {chat_id}")
+                await asyncio.sleep(0.5)
             
-            # Short delay between chats
+            if phrase3:
+                await context.bot.send_poll(
+                    chat_id=chat_id,
+                    question=f"🇷🇺 Что означает эта фраза: \"{phrase3['phrase']}\"?",
+                    options=phrase3['ru']['options'],
+                    type=Poll.QUIZ,
+                    correct_option_id=phrase3['ru']['correct_id'],
+                    is_anonymous=True
+                )
+                logger.info(f"Sent RU quiz 1 to chat {chat_id}")
+                await asyncio.sleep(0.5)
+            
+            if phrase4:
+                await context.bot.send_poll(
+                    chat_id=chat_id,
+                    question=f"🇷🇺 Что означает эта фраза: \"{phrase4['phrase']}\"?",
+                    options=phrase4['ru']['options'],
+                    type=Poll.QUIZ,
+                    correct_option_id=phrase4['ru']['correct_id'],
+                    is_anonymous=True
+                )
+                logger.info(f"Sent RU quiz 2 to chat {chat_id}")
+            
             await asyncio.sleep(0.5)
             
         except Exception as e:
