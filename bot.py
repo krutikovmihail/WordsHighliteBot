@@ -369,7 +369,7 @@ async def send_random_words(context: ContextTypes.DEFAULT_TYPE):
             if phrase1:
                 await context.bot.send_poll(
                     chat_id=chat_id,
-                    question=f"🇬🇧 What does this phrase mean: \"{phrase1['phrase']}\"?",
+                    question=f"What does this phrase mean: \"{phrase1['phrase']}\"?",
                     options=phrase1['en']['options'],
                     type=Poll.QUIZ,
                     correct_option_id=phrase1['en']['correct_id'],
@@ -381,7 +381,7 @@ async def send_random_words(context: ContextTypes.DEFAULT_TYPE):
             if phrase2:
                 await context.bot.send_poll(
                     chat_id=chat_id,
-                    question=f"🇬🇧 What does this phrase mean: \"{phrase2['phrase']}\"?",
+                    question=f"What does this phrase mean: \"{phrase2['phrase']}\"?",
                     options=phrase2['en']['options'],
                     type=Poll.QUIZ,
                     correct_option_id=phrase2['en']['correct_id'],
@@ -393,7 +393,7 @@ async def send_random_words(context: ContextTypes.DEFAULT_TYPE):
             if phrase3:
                 await context.bot.send_poll(
                     chat_id=chat_id,
-                    question=f"🇷🇺 Что означает эта фраза: \"{phrase3['phrase']}\"?",
+                    question=f"Что означает эта фраза: \"{phrase3['phrase']}\"?",
                     options=phrase3['ru']['options'],
                     type=Poll.QUIZ,
                     correct_option_id=phrase3['ru']['correct_id'],
@@ -405,7 +405,7 @@ async def send_random_words(context: ContextTypes.DEFAULT_TYPE):
             if phrase4:
                 await context.bot.send_poll(
                     chat_id=chat_id,
-                    question=f"🇷🇺 Что означает эта фраза: \"{phrase4['phrase']}\"?",
+                    question=f"Что означает эта фраза: \"{phrase4['phrase']}\"?",
                     options=phrase4['ru']['options'],
                     type=Poll.QUIZ,
                     correct_option_id=phrase4['ru']['correct_id'],
